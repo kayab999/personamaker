@@ -74,9 +74,10 @@ verify each row against the code before quoting it.
 | v7.2 C01–C03 | Tribunal, Arena 300+45m, golden IPC schema |
 | Q&A remediation | Rich `compose_system_prompt`, modes, RAG header |
 | R0 identity | `character_id` + conversation UUID; never `"user"` as character file |
-| R1–R3 product | Sampling wired, stream freeze, context pill, edit hidden |
+| R1–R3 product | Sampling wired, context pill, edit hidden |
 | Architecture freeze A–C | NDJSON-only interactive chat; shared inference helpers; diagnostics |
 | Phase B1 (2026-10-30) | Real token streaming: unified pipeline, explicit lifecycle, cancellable, partial preserved |
+| Hardening audit (2026-12-21) | Supply-chain refresh (RustSec + OSV/GHSA gates), strict TTS URL validation + scoped key, scoped asset protocol for images, XSS sinks escaped, fs plugin removed, 256-bit env-based session key, current llama.cpp flags, runtime `/props` context, reasoning_content handling, backend single-flight guard, CJK-aware token estimate |
 | Phase B2 backend (2026-11) | Non-destructive message revisions (`revisions.ndjson` + fold); UI still hidden |
 | Audit Phase 0 (2026-11-04) | Fixed `withGlobalTauri` + unregistered `load_messages_for_display`; IPC contract gate |
 | Audit Phase 1 (2026-11-04) | PDF pipe deadlock, memory-monitor PID, loopback URL parsing, `expect()` removal, knowledge delete/reindex |
@@ -304,8 +305,8 @@ Reasons recorded: `request_threshold`, `uptime_threshold`, `memory_pressure`. Ex
 | IPC | `callTauri` → throw + toast |
 | Chat load | Bounded `load_messages_for_display` + “Load earlier” |
 | Send | Unified path → `send_message_with_images` with sampling + character_id |
-| Stream | **Frozen off** (R2-A); toggle disabled in Settings |
-| Context | Pill shows estimated tokens / budget |
+| Stream | **Live** (Phase B1): `stream_message_with_images` + `llm-stream` events; toggle in Settings (default on, persisted); Stop button aborts |
+| Context | Pill shows estimated tokens / budget; runtime context refreshed from `/props` or `/v1/models` after start |
 | Edit | UI removed for RC |
 | Diagnostics | ServerState, Arena (+ last reset), memory, RAG status, orphans |
 

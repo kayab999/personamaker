@@ -377,17 +377,6 @@ async function initApp() {
         }
     }
 
-    // === Professional Architecture (WS4): Load canonical IPC contract for future validation ===
-    try {
-        const contract = await callTauri('generate_type_schemas');
-        if (contract) {
-            window.LocalPersonaIPCContract = contract;
-            console.log('[LocalPersona] IPC contract loaded for runtime validation (professional contract enforcement).');
-        }
-    } catch (e) {
-        console.warn('[LocalPersona] Could not load IPC contract at startup:', e);
-    }
-
     // Wire 10/10 Diagnostics UI
     try {
         wireDiagnosticsUI();
@@ -862,7 +851,7 @@ function renderMessages(history, character) {
                 </div>
                 <div class="bg-chat-ai rounded-2xl rounded-tl-md px-4 py-3 max-w-[80%] shadow-sm">
                     <p class="text-sm text-gray-200 message-content whitespace-pre-wrap">${escapeHtml(character.greeting)}</p>
-                    <span class="text-[10px] text-gray-600 mt-2 block">${character.name}</span>
+                    <span class="text-[10px] text-gray-600 mt-2 block">${escapeHtml(character.name)}</span>
                 </div>
             </div>`;
         resolvePendingAvatars(container);
@@ -896,7 +885,7 @@ function renderMessages(history, character) {
                     <div class="bg-chat-ai rounded-2xl rounded-tl-md px-4 py-3 max-w-[80%] shadow-sm relative">
                         <p class="text-sm text-gray-200 message-content whitespace-pre-wrap">${formatMessageContent(msg.content)}</p>
                         ${renderMessageImages(msg.images)}
-                        <span class="text-[10px] text-gray-600 mt-1 block">${character.name} · ${time}</span>
+                        <span class="text-[10px] text-gray-600 mt-1 block">${escapeHtml(character.name)} · ${time}</span>
                         <div class="message-actions absolute -bottom-6 left-0 flex gap-1">
                             <button class="p-1 rounded hover:bg-surface-hover transition-colors" data-action="copy-message" data-index="${index}" title="Copy">
                                 <i data-lucide="copy" class="w-3 h-3 text-gray-500"></i>
@@ -914,14 +903,14 @@ function renderMessages(history, character) {
                     <div class="bg-chat-user rounded-2xl rounded-tr-md px-4 py-3 max-w-[80%] shadow-sm relative">
                         <p class="text-sm text-gray-100 message-content whitespace-pre-wrap">${escapeHtml(msg.content)}</p>
                         ${renderMessageImages(msg.images)}
-                        <span class="text-[10px] text-gray-500 mt-1 block text-right">${userName} · ${time}</span>
+                        <span class="text-[10px] text-gray-500 mt-1 block text-right">${escapeHtml(userName)} · ${time}</span>
                         <div class="message-actions absolute -bottom-6 right-0 flex gap-1">
                             <button class="p-1 rounded hover:bg-surface-hover transition-colors" data-action="copy-message" data-index="${index}" title="Copy">
                                 <i data-lucide="copy" class="w-3 h-3 text-gray-500"></i>
                             </button>
                         </div>
                     </div>
-                    <div class="w-8 h-8 rounded-full bg-accent/40 flex-shrink-0 flex items-center justify-center text-xs font-bold text-white shadow-md">${userName.slice(0, 2)}</div>
+                    <div class="w-8 h-8 rounded-full bg-accent/40 flex-shrink-0 flex items-center justify-center text-xs font-bold text-white shadow-md">${escapeHtml(userName.slice(0, 2))}</div>
                 </div>`;
         } else {
             return `
@@ -936,7 +925,7 @@ function renderMessages(history, character) {
                     <div class="bg-chat-ai rounded-2xl rounded-tl-md px-4 py-3 max-w-[80%] shadow-sm relative">
                         <p class="text-sm text-gray-200 message-content whitespace-pre-wrap">${formatMessageContent(msg.content)}</p>
                         ${renderMessageImages(msg.images)}
-                        <span class="text-[10px] text-gray-600 mt-1 block">${character.name} · ${time}</span>
+                        <span class="text-[10px] text-gray-600 mt-1 block">${escapeHtml(character.name)} · ${time}</span>
                         <div class="message-actions absolute -bottom-6 left-0 flex gap-1">
                             <button class="p-1 rounded hover:bg-surface-hover transition-colors" data-action="copy-message" data-index="${index}" title="Copy">
                                 <i data-lucide="copy" class="w-3 h-3 text-gray-500"></i>
@@ -2101,6 +2090,7 @@ async function sendMessage() {
                 conversationId: sendConversationId,
                 characterId: sendCharacterId,
                 content: '',
+                reasoning: '',
                 pendingImagePaths: payload.imagePaths.slice(),
             };
             // Live bubble: swap dots for the accumulating text.
@@ -2371,6 +2361,11 @@ function handleLlmStreamEvent(p) {
     if (p.kind === 'chunk' && typeof p.delta === 'string') {
         req.content += p.delta;
         updateStreamingContent(req.content);
+    } else if (p.kind === 'reasoning' && typeof p.delta === 'string') {
+        // Audit P1-3: reasoning tokens are streamed separately; keep them off
+        // the final answer bubble. If no final content arrives, the backend
+        // final event carries an explicit actionable error.
+        req.reasoning = (req.reasoning || '') + p.delta;
     } else if (p.kind === 'stalled') {
         showToast('Inference stalled — if the server is hung, stop the stream and resend.', 'info');
     } else if (p.kind === 'final') {
@@ -2742,7 +2737,7 @@ function openDiagnostics() {
                         Main LLM Server
                     </div>
                     <div class="text-sm space-y-0.5">
-                        <div><span class="text-gray-400">State:</span> <span class="font-mono">${llm.state || 'Unknown'}</span></div>
+                        <div><span class="text-gray-400">State:</span> <span class="font-mono">${escapeHtml(String(llm.state || 'Unknown'))}</span></div>
                         ${llm.port ? `<div><span class="text-gray-400">Port:</span> ${llm.port}</div>` : ''}
                         ${llm.model ? `<div class="truncate text-[10px]"><span class="text-gray-400">Model:</span> ${escapeHtml(llm.model.split('/').pop() || '')}</div>` : ''}
                         ${llm.arena ? `
@@ -2773,7 +2768,7 @@ function openDiagnostics() {
                         Voice / TTS Server <span class="text-[10px] text-amber-500/90 font-normal">Experimental</span>
                     </div>
                     <div class="text-sm space-y-0.5">
-                        <div><span class="text-gray-400">State:</span> <span class="font-mono">${voice.state || 'Unknown'}</span></div>
+                        <div><span class="text-gray-400">State:</span> <span class="font-mono">${escapeHtml(String(voice.state || 'Unknown'))}</span></div>
                         ${voice.port ? `<div><span class="text-gray-400">Port:</span> ${voice.port}</div>` : ''}
                         ${voice.arena ? `
                             <div class="pt-1 text-[11px] text-gray-400">
@@ -2836,7 +2831,7 @@ function openDiagnostics() {
                 html += `
                     <div class="bg-surface-light rounded-xl p-4 border border-gray-700/40 text-xs">
                         <div class="font-semibold mb-1">Circuit Breaker</div>
-                        <pre class="text-[9px] font-mono bg-black/40 p-2 rounded overflow-x-auto">${JSON.stringify(snapshot.circuit_breaker, null, 2)}</pre>
+                        <pre class="text-[9px] font-mono bg-black/40 p-2 rounded overflow-x-auto">${escapeHtml(JSON.stringify(snapshot.circuit_breaker, null, 2))}</pre>
                     </div>
                 `;
             }
@@ -2849,7 +2844,7 @@ function openDiagnostics() {
                         • Dual Arena Reset (requests + 45min uptime)<br>
                         • Automatic GGUF metadata parsing<br>
                         • Clean shutdown + process hygiene<br>
-                        • 16 enforced chaos/invariant tests
+                        • Enforced chaotic/invariant test suite (see CI)
                     </div>
                 </div>
             `;
@@ -2857,7 +2852,7 @@ function openDiagnostics() {
             content.innerHTML = html;
             if (window.lucide) window.lucide.createIcons();
         } catch (err) {
-            content.innerHTML = `<div class="text-red-400">Failed to load diagnostics: ${err}</div>`;
+            content.innerHTML = `<div class="text-red-400">Failed to load diagnostics: ${escapeHtml(String(err))}</div>`;
         }
     })();
 }
@@ -3340,9 +3335,9 @@ function setupEventListeners() {
             // New GGUF metadata display (10/10 plan - automatic GGUF understanding)
             let metaLine = '';
             if (model.architecture || model.context_length) {
-                const arch = model.architecture ? model.architecture.toUpperCase() : 'Unknown';
-                const ctx = model.context_length ? ` • ${model.context_length.toLocaleString()} ctx` : '';
-                const params = model.parameter_count ? ` • ~${(model.parameter_count / 1e9).toFixed(1)}B params` : '';
+                const arch = escapeHtml(model.architecture ? String(model.architecture).toUpperCase() : 'Unknown');
+                const ctx = model.context_length ? ` • ${Number(model.context_length).toLocaleString()} ctx` : '';
+                const params = model.parameter_count ? ` • ~${(Number(model.parameter_count) / 1e9).toFixed(1)}B params` : '';
                 metaLine = `<div class="text-[9px] text-gray-500">${arch}${ctx}${params}</div>`;
             }
 
@@ -3352,7 +3347,7 @@ function setupEventListeners() {
 
             html += `
                 <div class="model-row flex items-center justify-between px-3 py-2 cursor-pointer border-b border-gray-700/30 last:border-b-0 transition-colors ${selectedClasses}"
-                     data-model-path="${escapeHtml(model.path)}" data-model-index="${idx}">
+                     data-model-path="${escapeHtmlAttr(model.path)}" data-model-index="${idx}">
                     <div class="flex-1 min-w-0 pr-2">
                         <div class="font-medium text-gray-200 truncate flex items-center gap-1">
                             ${escapeHtml(model.filename)}
@@ -3638,7 +3633,7 @@ function setupEventListeners() {
     <li><strong class="text-gray-300">License:</strong> ${escapeHtml(info.license || 'MIT')}</li>
     <li><strong class="text-gray-300">Version:</strong> ${escapeHtml(info.version || 'dev')}</li>
   </ul>
-  <p class="text-[11px] text-gray-500">RC limitations: token streaming deferred; message edit deferred; voice/TTS experimental.</p>
+  <p class="text-[11px] text-gray-500">RC limitations: message edit UI is not exposed yet (revisions backend exists); voice/TTS experimental.</p>
   <hr class="border-gray-700/60 my-2"/>
   <p class="text-[11px] text-gray-500 uppercase tracking-wide">README</p>
 </div>`;

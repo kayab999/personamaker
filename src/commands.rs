@@ -37,6 +37,9 @@ pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
+        // Audit P1-6: never route loopback inference traffic through an
+        // environment-configured proxy.
+        .no_proxy()
         .build()
         .unwrap_or_else(|e| {
             log::error!("Failed to build HTTP client with custom config ({}), using default client", e);
@@ -67,6 +70,7 @@ fn build_stream_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .unwrap_or_else(|e| {
             log::error!("Failed to build stream HTTP client ({}), using default", e);
@@ -134,6 +138,32 @@ fn unregister_stream(request_id: &str) {
     if let Ok(mut map) = STREAM_REGISTRY.lock() {
         map.remove(request_id);
     }
+}
+
+/// Audit P1-10: backend single-flight guard. Only one generation may run at a
+/// time against the single-slot inference server; the UI `isGenerating` gate
+/// was the only protection before. Rejects concurrent send/stream/regenerate.
+static GENERATION_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct GenerationGuard;
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        GENERATION_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn try_begin_generation() -> Result<GenerationGuard, String> {
+    GENERATION_ACTIVE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .map(|_| GenerationGuard)
+        .map_err(|_| "A generation is already in progress. Stop or wait for it to finish.".to_string())
 }
 
 /// Terminal states for the streaming lifecycle; exactly-once finalization
@@ -232,10 +262,30 @@ pub async fn start_inference_server(
 ) -> Result<ServerStatus, String> {
     let mut manager = state.lock().await;
 
-    manager
+    let started = manager
         .start(request)
         .await
-        .map_err(|e| format!("Failed to start inference server: {}", e))
+        .map_err(|e| format!("Failed to start inference server: {}", e))?;
+    let port = started.port;
+    let key = manager.api_key();
+    drop(manager);
+
+    // Audit W4: once the server is up, query /props (or /v1/models) for the
+    // actual runtime per-slot context and feed it back to the manager so the
+    // token budget matches reality (--parallel split / --fit shrink).
+    if let Some(port) = port {
+        let server = state.inner().clone();
+        tokio::spawn(async move {
+            if let Some(ctx) =
+                crate::inference::fetch_runtime_context_length(port, key.as_deref()).await
+            {
+                let mut m = server.lock().await;
+                m.update_runtime_context_length(port, Some(ctx));
+            }
+        });
+    }
+
+    Ok(started)
 }
 
 /// Stops the running inference server.
@@ -333,12 +383,6 @@ pub async fn set_arena_reset_threshold(
     Ok(())
 }
 
-/// Simple ping used during development to verify the Rust backend is responding.
-#[command]
-pub fn greet(name: &str) -> String {
-    format!("Hello from LocalPersona Rust backend, {}!", name)
-}
-
 // ==================== AVATAR COMMANDS ====================
 
 /// Saves an uploaded avatar image to disk and returns the relative path
@@ -390,6 +434,8 @@ pub async fn export_characters(
 /// Lets the user pick a JSON file and returns its contents so the frontend can import.
 #[command]
 pub async fn import_characters(app: tauri::AppHandle) -> Result<String, String> {
+    /// Audit P1-7: cap import reads so a picked multi-GB file cannot OOM the app.
+    const MAX_IMPORT_BYTES: u64 = 10 * 1024 * 1024;
     let file_path = app
         .dialog()
         .file()
@@ -401,6 +447,20 @@ pub async fn import_characters(app: tauri::AppHandle) -> Result<String, String> 
     };
 
     let path_buf = path.into_path().map_err(|e| format!("Invalid path: {:?}", e))?;
+    let meta = std::fs::metadata(&path_buf)
+        .map_err(|e| format!("Failed to stat import file: {}", e))?;
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "Import file too large ({} bytes; max {} bytes)",
+            meta.len(),
+            MAX_IMPORT_BYTES
+        ));
+    }
+    if let Ok(link) = std::fs::symlink_metadata(&path_buf) {
+        if link.file_type().is_symlink() {
+            return Err("Import path must not be a symlink".to_string());
+        }
+    }
 
     std::fs::read_to_string(path_buf)
         .map_err(|e| format!("Failed to read import file: {}", e))
@@ -1014,6 +1074,16 @@ async fn post_chat_completion(
         })?;
         let mut content = parse_llm_response(&data)?;
         if content.trim().is_empty() {
+            if let Some(reasoning) = extract_reasoning(&data) {
+                log::warn!(
+                    "Model returned reasoning_content only ({} chars) with empty final content",
+                    reasoning.len()
+                );
+                return Err(format!(
+                    "Model spent its output budget on reasoning ({} chars of thinking) and returned no final answer. Increase max_tokens, lower reasoning effort, or use a non-thinking model. Nothing was saved.",
+                    reasoning.chars().count()
+                ));
+            }
             return Err(
                 "Model returned an empty response. Nothing was saved — try again.".to_string(),
             );
@@ -1253,6 +1323,7 @@ pub async fn send_message_with_images(
     max_tokens: Option<u32>,
     top_p: Option<f64>,
 ) -> Result<String, String> {
+    let _generation_guard = try_begin_generation()?;
     let prepared = prepare_send_pipeline(
         &app,
         state.inner(),
@@ -1302,6 +1373,8 @@ pub async fn send_message_with_images(
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamChunkOut {
     pub delta: Option<String>,
+    /// Audit P1-3: reasoning/thinking delta from `delta.reasoning_content`.
+    pub reasoning: Option<String>,
     pub finish_reason: Option<String>,
     pub done: bool,
     pub error: Option<String>,
@@ -1311,6 +1384,7 @@ pub struct StreamChunkOut {
 pub fn parse_stream_chunk(payload: &str) -> StreamChunkOut {
     let ignored = StreamChunkOut {
         delta: None,
+        reasoning: None,
         finish_reason: None,
         done: false,
         error: None,
@@ -1323,6 +1397,7 @@ pub fn parse_stream_chunk(payload: &str) -> StreamChunkOut {
     if p == "[DONE]" {
         return StreamChunkOut {
             delta: None,
+            reasoning: None,
             finish_reason: None,
             done: true,
             error: None,
@@ -1338,6 +1413,7 @@ pub fn parse_stream_chunk(payload: &str) -> StreamChunkOut {
             }
             return StreamChunkOut {
                 delta: None,
+                reasoning: None,
                 finish_reason: None,
                 done: false,
                 error: Some(format!("malformed stream payload {}: {}", head, e)),
@@ -1354,6 +1430,7 @@ pub fn parse_stream_chunk(payload: &str) -> StreamChunkOut {
             .unwrap_or_else(|| err.to_string());
         return StreamChunkOut {
             delta: None,
+            reasoning: None,
             finish_reason: None,
             done: false,
             error: Some(msg),
@@ -1366,15 +1443,24 @@ pub fn parse_stream_chunk(payload: &str) -> StreamChunkOut {
     }
     let delta = choice["delta"]["content"]
         .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    // Audit P1-3: llama.cpp reasoning models stream thoughts in
+    // `delta.reasoning_content`; don't drop them as "inert".
+    let reasoning = choice["delta"]["reasoning_content"]
+        .as_str()
+        .or_else(|| choice["delta"]["reasoning"].as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let finish_reason = choice["finish_reason"]
         .as_str()
         .map(|s| s.to_string());
-    if delta.is_none() && finish_reason.is_none() {
+    if delta.is_none() && reasoning.is_none() && finish_reason.is_none() {
         return ignored; // role-only or other inert delta
     }
     StreamChunkOut {
         delta,
+        reasoning,
         finish_reason,
         done: false,
         error: None,
@@ -1414,6 +1500,7 @@ where
 
     // Lifecycle boundary: PENDING → STREAMING (first successful protocol bytes).
     let mut received = String::new();
+    let mut reasoning = String::new();
     let mut finish_reason: Option<String> = None;
 
     let mut event_stream = response.bytes_stream();
@@ -1476,6 +1563,12 @@ where
                     }
                     let payload = line.strip_prefix("data: ").unwrap_or(line);
                     let out = parse_stream_chunk(payload);
+                    if let Some(r) = &out.reasoning {
+                        reasoning.push_str(r);
+                        emit(serde_json::json!({
+                            "kind": "reasoning", "requestId": request_id, "delta": r,
+                        }));
+                    }
                     if let Some(delta) = &out.delta {
                         received.push_str(delta);
                         emit(serde_json::json!({
@@ -1489,6 +1582,19 @@ where
                         return StreamOutcome::Failed { error: err.clone(), received };
                     }
                     if out.done {
+                        // Audit P1-3: reasoning-only stream (budget consumed by
+                        // thinking) → surface a specific, actionable error and
+                        // persist nothing (fail closed) instead of pretending an
+                        // empty answer completed.
+                        if received.trim().is_empty() && !reasoning.trim().is_empty() {
+                            return StreamOutcome::Failed {
+                                error: format!(
+                                    "Model spent its output budget on reasoning ({} chars of thinking) and returned no final answer. Increase max_tokens, lower reasoning effort, or use a non-thinking model.",
+                                    reasoning.chars().count()
+                                ),
+                                received,
+                            };
+                        }
                         let mut content = received;
                         if finish_reason.as_deref() == Some("length") {
                             log::warn!("Model response truncated due to max_tokens (finish_reason=length, streamed)");
@@ -1654,6 +1760,7 @@ pub async fn stream_message_with_images(
     max_tokens: Option<u32>,
     top_p: Option<f64>,
 ) -> Result<serde_json::Value, String> {
+    let generation_guard = try_begin_generation()?;
     let prepared = match prepare_send_pipeline(
         &app,
         state.inner(),
@@ -1685,6 +1792,8 @@ pub async fn stream_message_with_images(
 
     tauri::async_runtime::spawn(async move {
         use tauri::Emitter;
+        // Held until the stream finalizes (terminal state + persistence done).
+        let _generation_guard = generation_guard;
 
         // Mirrors the non-stream sampling & model label exactly (same
         // resolve_sampling_params inside the transport helper).
@@ -1807,6 +1916,19 @@ pub fn parse_llm_response(data: &serde_json::Value) -> Result<String, String> {
         .ok_or_else(|| "No content in model response".to_string())
 }
 
+/// Audit P1-3: extracts thinking/reasoning text from a llama.cpp response.
+/// Current llama.cpp (`--reasoning-format auto`) emits reasoning models' thoughts
+/// in `message.reasoning_content` (and may leave `content` empty when the
+/// generation budget was consumed by thinking). Exposed for tests.
+pub fn extract_reasoning(data: &serde_json::Value) -> Option<String> {
+    let msg = &data["choices"][0]["message"];
+    msg["reasoning_content"]
+        .as_str()
+        .or_else(|| msg["reasoning"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+}
+
 /// R6/C5: apply truncation marker if finish_reason == "length". Exposed for audit regression test.
 // pub for audit tests only
 #[doc(hidden)]
@@ -1897,11 +2019,40 @@ pub async fn save_uploaded_image(
     if !source.exists() {
         return Err("Source image file does not exist".to_string());
     }
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|e| format!("Failed to stat source image: {}", e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Source image must be a regular file".to_string());
+    }
+    if meta.len() > MAX_SINGLE_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "Image too large ({} bytes; max {} bytes)",
+            meta.len(),
+            MAX_SINGLE_IMAGE_BYTES
+        ));
+    }
 
-    let extension = source
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png");
+    // Audit P1-7: never trust the extension — sniff real image bytes and
+    // derive the stored extension from the detected type.
+    let image_bytes = std::fs::read(source)
+        .map_err(|e| format!("Failed to read source image: {}", e))?;
+    if image_bytes.len() > MAX_SINGLE_IMAGE_BYTES {
+        return Err(format!(
+            "Image too large ({} bytes; max {} bytes)",
+            image_bytes.len(),
+            MAX_SINGLE_IMAGE_BYTES
+        ));
+    }
+    let detected = infer::get(&image_bytes)
+        .filter(|kind| kind.mime_type().starts_with("image/"))
+        .ok_or_else(|| "Source file is not a recognized image (png/jpg/webp/gif)".to_string())?;
+    let extension = match detected.mime_type() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
 
     let id = Uuid::new_v4().to_string();
     let filename = match original_name {
@@ -1912,8 +2063,6 @@ pub async fn save_uploaded_image(
     let dest_path = images_dir.join(&filename);
 
     // Phase 1.5: Atomic write to prevent corruption on crash during copy
-    let image_bytes = std::fs::read(source)
-        .map_err(|e| format!("Failed to read source image: {}", e))?;
     storage::atomic_write_bytes(&dest_path, &image_bytes)
         .map_err(|e| format!("Failed to write image atomically: {}", e))?;
 
@@ -2152,6 +2301,7 @@ pub async fn regenerate_last_message(
     top_p: Option<f64>,
     from_message_id: Option<String>,
 ) -> Result<String, String> {
+    let _generation_guard = try_begin_generation()?;
     crate::conversation::validate_conv_id(&conversation_id)?;
 
     let meta_for_ids = crate::conversation::load_metadata(&app, &conversation_id)?;
@@ -2330,20 +2480,35 @@ pub async fn get_user_manual_content(app: tauri::AppHandle) -> Result<String, St
     std::fs::read_to_string(&path).map_err(|e| format!("Failed to read manual: {}", e))
 }
 
+/// Audit P1-7: validates an external URL (parse-based, http/https only).
+/// Exposed for tests; `open_external_url` is the only IPC caller.
+pub fn validate_external_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    // Audit P1-7: parse instead of prefix-matching. Reject control chars and
+    // require scheme http/https with a host.
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL must not contain whitespace or control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {}", e))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http:// and https:// URLs are allowed for security reasons".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL must include a host".to_string());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
 /// Opens an external http/https URL using the system default handler.
 /// Uses the safe `open` crate to avoid command injection.
 /// Only http/https schemes are allowed.
 #[command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("URL cannot be empty".to_string());
-    }
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err("Only http:// and https:// URLs are allowed for security reasons".to_string());
-    }
-
-    open::that(trimmed).map_err(|e| format!("Failed to open URL: {}", e))
+    let validated = validate_external_url(&url)?;
+    open::that(validated).map_err(|e| format!("Failed to open URL: {}", e))
 }
 
 /// Opens a native file picker for the user to select their llama-server binary.
@@ -2715,13 +2880,18 @@ pub async fn generate_speech(
 
     let endpoint = tts_endpoint.unwrap_or_else(|| "http://localhost:8081/v1/audio/speech".to_string());
 
-    // Phase 1.5: SSRF prevention — validate TTS endpoint is localhost-only
-    let is_localhost = endpoint.starts_with("http://localhost:")
-        || endpoint.starts_with("http://127.0.0.1:")
-        || endpoint.starts_with("http://[::1]:");
-    if !is_localhost {
-        return Err("TTS endpoint must be on localhost (127.0.0.1, localhost, or [::1]) for security".to_string());
-    }
+    // Audit P0-3: use the strict parser (no userinfo smuggling like
+    // `http://localhost:8081@evil.example`). The old starts_with check let that
+    // through AND then attached the managed voice session key to the request.
+    validate_localhost_endpoint(
+        endpoint
+            .strip_suffix("/v1/audio/speech")
+            .unwrap_or(&endpoint),
+    )
+    .map_err(|_| {
+        "TTS endpoint must be on localhost (127.0.0.1, localhost, or [::1]) for security"
+            .to_string()
+    })?;
 
     let client = HTTP_CLIENT.clone();
 
@@ -2734,18 +2904,24 @@ pub async fn generate_speech(
         "response_format": "wav"
     });
 
-    // P1-4: attach managed voice-server session key when available (best-effort,
+    // P1-4 + P0-3: attach the managed voice-server session key ONLY when the
+    // request targets the managed voice server's own api_base (best-effort,
     // non-blocking — TTS must not contend the server Mutex for HTTP I/O).
-    let voice_key: Option<String> = voice_server
+    let (voice_key, managed_base): (Option<String>, Option<String>) = voice_server
         .inner()
         .try_lock()
-        .ok()
-        .and_then(|m| m.api_key());
+        .map(|m| (m.api_key(), m.api_base()))
+        .unwrap_or((None, None));
+    let endpoint_is_managed = managed_base.as_deref().is_some_and(|base| {
+        endpoint == format!("{}/audio/speech", base) || endpoint.starts_with(&format!("{}/", base))
+    });
     let mut tts_req = client
         .post(&endpoint)
         .header("Host", endpoint_host_header(&endpoint));
-    if let Some(ref key) = voice_key {
-        tts_req = tts_req.bearer_auth(key);
+    if endpoint_is_managed {
+        if let Some(ref key) = voice_key {
+            tts_req = tts_req.bearer_auth(key);
+        }
     }
     let response = tts_req
         .json(&body)
@@ -3090,14 +3266,6 @@ pub fn get_ipc_contract() -> serde_json::Value {
             }
         }
     })
-}
-
-/// C02 (historical) + v7.2 C03 remediation:
-/// Tauri command that exposes the current IPC contract to the frontend at runtime.
-/// The real protection against drift is the golden file + `test_ipc_schema_has_no_drift`.
-#[command]
-pub async fn generate_type_schemas() -> Result<serde_json::Value, String> {
-    Ok(get_ipc_contract())
 }
 
 #[cfg(test)]
@@ -3458,6 +3626,14 @@ mod streaming_tests {
     #[test]
     fn cancel_unknown_request_id_is_false() {
         assert!(!cancel_stream_request("never-registered-anywhere"));
+    }
+
+    #[test]
+    fn generation_guard_rejects_second_and_recovers_on_drop() {
+        let first = try_begin_generation().expect("first generation acquires guard");
+        assert!(try_begin_generation().is_err(), "second must be rejected");
+        drop(first);
+        assert!(try_begin_generation().is_ok(), "guard releases on drop");
     }
 
     // ==================== AssistantMeta → build_assistant_msg ====================

@@ -90,10 +90,113 @@ pub fn get_app_nonce() -> String {
     NONCE.clone()
 }
 
-/// P1-4: generates a random per-session API key (32 hex chars, no special chars
-/// so it is safe to pass as a CLI arg and HTTP header without quoting issues).
+/// P1-4 + audit W2: generates a 256-bit per-session API key from the OS
+/// CSPRNG (hex-encoded, no special chars; handed to llama-server via the
+/// `LLAMA_API_KEY` environment variable so it never appears in /proc/<pid>/cmdline).
 fn generate_session_api_key() -> String {
-    uuid::Uuid::new_v4().to_string().replace('-', "")
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{:02x}", b);
+        }
+        return out;
+    }
+    // Extremely unlikely fallback: two UUIDv4s (still CSPRNG-backed, 244 bits).
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Audit W4: parses llama.cpp `GET /props` to get the runtime per-slot context
+/// (`default_generation_settings.n_ctx`). This reflects `--parallel` splitting
+/// and any runtime shrink (`--fit`), which GGUF metadata alone cannot know.
+pub fn parse_runtime_context_from_props(props: &serde_json::Value) -> Option<u32> {
+    props
+        .pointer("/default_generation_settings/n_ctx")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// Audit W4: fetches the server's runtime context length from `/props`
+/// (primary) or `/v1/models` `context_length` (fallback). Bounded retries so
+/// startup warming (503/connection refused) is tolerated. Never follows
+/// redirects, never uses env proxies, pins Host, sends the session Bearer key.
+pub async fn fetch_runtime_context_length(port: u16, api_key: Option<&str>) -> Option<u32> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .ok()?;
+    let host = format!("127.0.0.1:{}", port);
+    for attempt in 0..10u8 {
+        let props_url = format!("http://127.0.0.1:{}/props", port);
+        let mut req = client.get(&props_url).header("Host", &host);
+        if let Some(key) = api_key {
+            req = req.bearer_auth(key);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(ctx) = parse_runtime_context_from_props(&v) {
+                        return Some(ctx);
+                    }
+                }
+                // /props answered but no n_ctx field — try /v1/models fallback.
+                let models_url = format!("http://127.0.0.1:{}/v1/models", port);
+                let mut mreq = client.get(&models_url).header("Host", &host);
+                if let Some(key) = api_key {
+                    mreq = mreq.bearer_auth(key);
+                }
+                if let Ok(mresp) = mreq.send().await {
+                    if mresp.status().is_success() {
+                        if let Ok(v) = mresp.json::<serde_json::Value>().await {
+                            if let Some(ctx) = v["data"][0]["context_length"]
+                                .as_u64()
+                                .filter(|&n| n > 0)
+                                .and_then(|n| u32::try_from(n).ok())
+                            {
+                                return Some(ctx);
+                            }
+                        }
+                    }
+                }
+                return None; // server answered; no runtime context advertised
+            }
+            Ok(resp) if resp.status().as_u16() == 404 => {
+                // Older server without /props: try /v1/models directly.
+                let models_url = format!("http://127.0.0.1:{}/v1/models", port);
+                let mut mreq = client.get(&models_url).header("Host", &host);
+                if let Some(key) = api_key {
+                    mreq = mreq.bearer_auth(key);
+                }
+                if let Ok(mresp) = mreq.send().await {
+                    if mresp.status().is_success() {
+                        if let Ok(v) = mresp.json::<serde_json::Value>().await {
+                            if let Some(ctx) = v["data"][0]["context_length"]
+                                .as_u64()
+                                .filter(|&n| n > 0)
+                                .and_then(|n| u32::try_from(n).ok())
+                            {
+                                return Some(ctx);
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+        if attempt < 9 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    None
 }
 
 /// A6 hardening: verify PID actually belongs to llama-server/mock before acting.
@@ -246,8 +349,10 @@ pub struct LlamaServerManager {
     max_uptime_before_reset: std::time::Duration,
 
     // Phase 4: Dynamic context budget
-    /// Context length from the currently loaded GGUF model (for smart token budgeting)
+    /// Context length from the currently loaded GGUF model (fallback estimate)
     model_context_length: Option<u32>,
+    /// Audit W4: runtime per-slot context reported by /props or /v1/models
+    runtime_context_length: Option<u32>,
 
     // Phase C2: last Arena Reset observability
     /// Human-readable reason for the most recent Arena Reset (if any)
@@ -276,6 +381,7 @@ impl LlamaServerManager {
             last_started_at: None,
             max_uptime_before_reset: DEFAULT_MAX_UPTIME_BEFORE_RESET,
             model_context_length: None,
+            runtime_context_length: None,
             last_reset_reason: None,
             last_reset_at_unix_ms: None,
             current_api_key: None,
@@ -285,6 +391,17 @@ impl LlamaServerManager {
     /// P1-4: returns the current session API key (if server was started with auth).
     pub fn api_key(&self) -> Option<String> {
         self.current_api_key.clone()
+    }
+
+    /// Audit W4: store runtime context length fetched from the live server.
+    /// Ignores stale updates from a previous server instance (port mismatch).
+    pub fn update_runtime_context_length(&mut self, port: u16, ctx: Option<u32>) {
+        if self.current_port == Some(port) {
+            if let Some(ctx) = ctx {
+                log::info!("Runtime context length for port {}: {} tokens", port, ctx);
+                self.runtime_context_length = Some(ctx);
+            }
+        }
     }
 
     /// Finds the llama-server binary using a robust, cross-platform search strategy.
@@ -415,14 +532,17 @@ impl LlamaServerManager {
 
                 let mut cmd = Command::new(&binary);
 
+                // Audit W2: hand the session key to llama-server via env
+                // (LLAMA_API_KEY) instead of argv, so other local processes
+                // cannot read it from /proc/<pid>/cmdline.
+                cmd.env("LLAMA_API_KEY", &session_key);
+
                 cmd.arg("--model")
                     .arg(&req.model_path)
                     .arg("--port")
                     .arg(candidate.to_string())
                     .arg("--host")
-                    .arg("127.0.0.1")
-                    .arg("--api-key")
-                    .arg(&session_key);
+                    .arg("127.0.0.1");
 
         // Context size
         if let Some(ctx) = req.ctx_size {
@@ -431,12 +551,17 @@ impl LlamaServerManager {
             }
         }
 
-        // GPU layers
-        if let Some(ngl) = req.gpu_layers {
-            cmd.arg("-ngl").arg(ngl.to_string());
-        } else {
-            // Sensible default: try to offload as much as possible
-            cmd.arg("-ngl").arg("-1");
+        // GPU layers (current llama.cpp: N | auto | all)
+        match req.gpu_layers {
+            Some(ngl) if ngl < 0 => {
+                cmd.arg("-ngl").arg("all");
+            }
+            Some(ngl) => {
+                cmd.arg("-ngl").arg(ngl.to_string());
+            }
+            None => {
+                cmd.arg("-ngl").arg("auto");
+            }
         }
 
         // Threads
@@ -444,8 +569,9 @@ impl LlamaServerManager {
             cmd.arg("--threads").arg(t.to_string());
         }
 
+        // Audit P1-1: current llama.cpp `--flash-attn` takes [on|off|auto].
         if req.flash_attn {
-            cmd.arg("--flash-attn");
+            cmd.arg("--flash-attn").arg("on");
         }
 
         // Vision support: pass mmproj if this is a multimodal model
@@ -463,8 +589,10 @@ impl LlamaServerManager {
         cmd.arg("--ubatch-size").arg("512");
         cmd.arg("--parallel").arg("1"); // We can increase later
 
-        // Important: we want to see when the server is ready
-        cmd.arg("--verbose-prompt").arg("false");
+        // Audit P1-5: do not echo arbitrary Origins with credentials (default *).
+        // Only our own processes (Rust backend) call this loopback server.
+        cmd.arg("--cors-origins").arg("localhost");
+        cmd.arg("--no-cors-credentials");
 
         // Capture output so we can detect readiness
         cmd.stdout(Stdio::piped());
@@ -535,6 +663,7 @@ impl LlamaServerManager {
         self.current_model = Some(req.model_path.clone());
         self.current_mmproj = req.mmproj_path.clone();
         self.last_error = None;
+        self.runtime_context_length = None;
         // P1-4: store session key (cleared on stop()/death).
         self.current_api_key = Some(session_key.clone());
 
@@ -623,6 +752,7 @@ impl LlamaServerManager {
         self.current_api_key = None;
         self.current_model = None;
         self.current_mmproj = None;
+        self.runtime_context_length = None;
         self.request_count = 0;
         self.last_start_request = None;
         self.starting_since = None;
@@ -649,9 +779,10 @@ impl LlamaServerManager {
                     let port = self.current_port;
                     self.child = None;
                     self.current_port = None;
-        self.current_api_key = None;
+                    self.current_api_key = None;
                     self.current_model = None;
                     self.current_mmproj = None;
+                    self.runtime_context_length = None;
                     self.last_error = Some(format!("Server process exited with status: {}", status));
                     self.request_count = 0;
                     // Keep last_start_request so auto_restart_if_needed / Arena Reset can recover.
@@ -731,7 +862,7 @@ impl LlamaServerManager {
             pid: self.child.as_ref().and_then(|c| c.id()),
             last_error: self.last_error.clone(),
             vision_enabled: self.current_mmproj.is_some(),
-            model_context_length: self.model_context_length,
+            model_context_length: self.model_context_length(),
             request_count: self.request_count,
             max_requests_before_reset: self.max_requests_before_reset,
         }
@@ -855,9 +986,10 @@ impl LlamaServerManager {
         self.max_uptime_before_reset = duration;
     }
 
-    /// Phase 4: Voice doesn't use GGUF context length (always None).
+    /// Audit W4: effective context length = runtime-reported (/props or
+    /// /v1/models) when available, else the GGUF training metadata estimate.
     pub fn model_context_length(&self) -> Option<u32> {
-        self.model_context_length
+        self.runtime_context_length.or(self.model_context_length)
     }
 }
 
@@ -968,20 +1100,29 @@ impl VoiceServerManager {
         };
 
         let mut cmd = Command::new(&binary);
+        // Audit W2: env-based session key (not argv-visible).
+        cmd.env("LLAMA_API_KEY", &session_key);
         cmd.arg("--model").arg(&req.model_path)
            .arg("--port").arg(port.to_string())
-           .arg("--host").arg("127.0.0.1")
-           .arg("--api-key").arg(&session_key);
+           .arg("--host").arg("127.0.0.1");
 
-        if let Some(ngl) = req.gpu_layers {
-            cmd.arg("-ngl").arg(ngl.to_string());
-        } else {
-            cmd.arg("-ngl").arg("-1");
+        match req.gpu_layers {
+            Some(ngl) if ngl < 0 => {
+                cmd.arg("-ngl").arg("all");
+            }
+            Some(ngl) => {
+                cmd.arg("-ngl").arg(ngl.to_string());
+            }
+            None => {
+                cmd.arg("-ngl").arg("auto");
+            }
         }
 
         if req.flash_attn {
-            cmd.arg("--flash-attn");
+            cmd.arg("--flash-attn").arg("on");
         }
+        cmd.arg("--cors-origins").arg("localhost");
+        cmd.arg("--no-cors-credentials");
 
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -1050,6 +1191,12 @@ impl VoiceServerManager {
             request_count: 0,
             max_requests_before_reset: self.max_requests_before_reset,
         })
+    }
+
+    /// Returns the current voice server API base URL if running.
+    pub fn api_base(&self) -> Option<String> {
+        self.current_port
+            .map(|p| format!("http://127.0.0.1:{}/v1", p))
     }
 
     /// FIX-I01: Graceful shutdown for voice server (same pattern as LlamaServerManager).
@@ -1335,6 +1482,7 @@ async fn wait_for_server_ready(port: u16, timeout: Duration, api_key: Option<Str
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 

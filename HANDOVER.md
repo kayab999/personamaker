@@ -156,9 +156,9 @@ seven advisories landed against the TLS stack after the last green run
 `rustls-webpki` 0.103.15 (-0382), `webpki-roots` / `webpki-root-certs` 1.0.7
 (-0381/0383). Lockfile refresh fixed all seven (rustls 0.23.46,
 rustls-webpki 0.103.16, webpki-* 1.0.11, tokio 1.54.1, anyhow 1.0.104,
-yanked der 0.8.3). `cargo audit` now reports **0 vulnerabilities** and 8
-standing warnings (glib pinned by gtk-rs/tauri; unic-* via `urlpattern` ←
-`tauri-utils`; paste/proc-macro-error are build-time).
+yanked der 0.8.3). `cargo audit` reported **0 vulnerabilities** and 8
+standing warnings on 2026-11-04; re-audited and refreshed 2026-12-21 (see
+Hardening audit section below — now 6 standing warnings).
 
 Also fixed a silent governance hole: `cargo audit` only auto-loads
 `.cargo/audit.toml`, never a root `audit.toml`. The accepted-risk list was at
@@ -167,6 +167,39 @@ repeated as `--ignore` flags. Config moved to `.cargo/audit.toml`, CI runs a
 bare `cargo audit`, and
 `tests/destructive_tests.rs::test_audit_config_is_in_the_path_cargo_audit_reads`
 fails if the root file returns or CI re-duplicates the ignores.
+
+## Hardening audit — DONE (2026-12-21)
+
+Supply-chain refresh: `tauri` 2.11.2 → 2.12.7 (fixes GHSA-w28w-mhc8-qvjv /
+CVE-2026-155318), `serde_json` 1.0.157, `url` 2.5.9, `cookie` 0.18.4,
+`quinn-proto` 0.11.19, `quinn-udp` 0.5.16, `serde_with` 3.25.0 (OSV
+GHSA-7gcf-g7xr-8hxj). `cargo audit` = 0 vulnerabilities (warnings only);
+new `scripts/osv_check.py` adds GHSA/OSV coverage to CI and passes clean.
+
+Security/correctness fixes:
+- `generate_speech` now uses strict loopback URL validation (userinfo
+  smuggling rejected) and only attaches the managed voice key when the
+  request targets the managed voice server.
+- Asset protocol enabled with `$APPDATA/images|avatars|characters` scope
+  (`protocol-asset` feature) so chat/upload images actually render.
+- Escaped remaining XSS sinks (GGUF architecture, diagnostics JSON/errors,
+  character names/nicknames, server state); stale "streaming deferred" text
+  removed.
+- Removed unused `tauri-plugin-fs` (plugin, Cargo dep, broad capabilities)
+  and debug commands `greet` / `generate_type_schemas` from production IPC.
+- Session API key: 256-bit CSPRNG, passed via `LLAMA_API_KEY` env (not argv);
+  llama-server spawned with `--cors-origins localhost --no-cors-credentials`.
+- Current llama.cpp flags: `--flash-attn on`, `-ngl all|auto|N`, removed
+  `--verbose-prompt`; runtime context read from `/props` or `/v1/models`
+  and preferred over GGUF estimate; reasoning_content parsed for non-stream
+  and SSE with an actionable reasoning-only error (nothing persisted).
+- Backend single-flight guard rejects concurrent send/stream/regenerate;
+  CJK/emoji-aware token estimate; HTTP clients `.no_proxy()`; input caps +
+  image sniffing for avatars/uploads/imports; parse-based external URL check.
+- CI: actions/tool installs pinned, `sbom` included in verdict, OSV step;
+  `tests/hardening_tests.rs` covers the new regressions.
+- Docs: streaming status corrected (§7), audit.toml PDF note/standing warnings
+  updated, test counts refreshed.
 
 ## Rules for the next agent
 

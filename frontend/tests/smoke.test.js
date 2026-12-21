@@ -100,3 +100,20 @@ describe('renderSingleMessage (hostile character + content)', () => {
     );
   });
 });
+
+describe('audit hardening sinks (models + diagnostics)', () => {
+  const src = fs.readFileSync(scriptPath, 'utf8');
+
+  it('escapes model metadata and attribute paths', () => {
+    assert.ok(src.includes("escapeHtml(model.architecture"), 'GGUF architecture must be escaped');
+    assert.ok(src.includes('data-model-path="${escapeHtmlAttr(model.path)}"'), 'model path attr must use attribute-safe escaping');
+    assert.ok(!src.includes('data-model-path="${escapeHtml('), 'raw escapeHtml in model path attribute');
+  });
+
+  it('escapes diagnostics JSON, error text and server state', () => {
+    assert.ok(src.includes('escapeHtml(JSON.stringify(snapshot.circuit_breaker'), 'diagnostics JSON must be escaped');
+    assert.ok(src.includes('escapeHtml(String(err))'), 'diagnostics error text must be escaped');
+    assert.ok(src.includes("escapeHtml(String(llm.state || 'Unknown'))"), 'LLM state must be escaped');
+    assert.ok(src.includes("escapeHtml(String(voice.state || 'Unknown'))"), 'voice state must be escaped');
+  });
+});

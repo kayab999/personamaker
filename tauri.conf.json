@@ -24,8 +24,16 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: asset:; connect-src 'self' http://localhost:* http://127.0.0.1:* asset:; base-uri 'none'; form-action 'none'; object-src 'none'",
-      "freezePrototype": true
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: asset: http://asset.localhost; connect-src 'self' http://localhost:* http://127.0.0.1:* asset: http://asset.localhost; base-uri 'none'; form-action 'none'; object-src 'none'",
+      "freezePrototype": true,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/images/**",
+          "$APPDATA/avatars/**",
+          "$APPDATA/characters/**"
+        ]
+      }
     }
   },
   "bundle": {

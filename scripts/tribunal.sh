@@ -30,11 +30,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 echo "🛡️  Ejecutando el Tribunal Implacable (v12.1)..."
-echo "    Scope: cargo check + destructive + property + IPC contract (Arena Reset, ndjson integrity, locks, ID validation, etc.)"
+echo "    Scope: cargo check + lib tests + destructive + property + IPC contract + hardening + frontend smoke"
 echo ""
 
 # 1. Compilation gate
-echo "→ [1/4] cargo check (compilation + type safety)..."
+echo "→ [1/7] cargo check (compilation + type safety)..."
 if ! cargo check 2>&1; then
     echo ""
     echo "❌ El Tribunal rechaza este commit."
@@ -46,7 +46,15 @@ echo "   ✓ cargo check limpio."
 
 # 2. Destructive / Invariant tests (the real Tribunal battery)
 echo ""
-echo "→ [2/4] Destructive tests (invariantes de integridad, Arena Reset, corrupción, concurrencia, identity)..."
+echo "→ [2/7] Unit/lib tests (prompt composer, parser, storage, streaming etc.)..."
+if ! cargo test --lib -- --quiet 2>&1; then
+    echo "❌ El Tribunal rechaza este commit. Unit/lib tests failed."
+    exit 1
+fi
+echo "   ✓ Unit/lib tests passed."
+
+echo ""
+echo "→ [3/7] Destructive tests (invariantes de integridad, Arena Reset, corrupción, concurrencia, identity)..."
 if ! cargo test --test destructive_tests -- --quiet 2>&1; then
     echo ""
     echo "❌ El Tribunal rechaza este commit."
@@ -62,7 +70,7 @@ echo "   ✓ Destructive / invariant tests passed."
 
 # 3. Property tests (aligned with CI proptest job — R0)
 echo ""
-echo "→ [3/4] Property-based tests (ID validation, truncate, circuit breaker)..."
+echo "→ [4/7] Property-based tests (ID validation, truncate, circuit breaker)..."
 if ! cargo test --test property_tests -- --quiet 2>&1; then
     echo ""
     echo "❌ El Tribunal rechaza este commit."
@@ -77,7 +85,7 @@ echo "   ✓ Property tests passed."
 # Tribunal: `app.withGlobalTauri` unset (inert frontend) and a frontend
 # command missing from generate_handler! (dead chat view).
 echo ""
-echo "→ [4/4] IPC contract (frontend <-> backend command parity, Tauri global API)..."
+echo "→ [5/7] IPC contract (frontend <-> backend command parity, Tauri global API)..."
 if ! cargo test --test ipc_contract -- --quiet 2>&1; then
     echo ""
     echo "❌ El Tribunal rechaza este commit."
@@ -89,9 +97,31 @@ if ! cargo test --test ipc_contract -- --quiet 2>&1; then
 fi
 echo "   ✓ IPC contract verified (every callTauri is registered; global API on)."
 
+# 6. Hardening regressions (audit Dec 2026)
+echo ""
+echo "→ [6/7] Hardening regression tests..."
+if ! cargo test --test hardening_tests -- --quiet 2>&1; then
+    echo "❌ El Tribunal rechaza este commit. Hardening regression tests failed."
+    exit 1
+fi
+echo "   ✓ Hardening regressions passed."
+
+# 7. Frontend smoke (XSS properties, zero deps) — skipped if node absent
+echo ""
+echo "→ [7/7] Frontend smoke tests (node)..."
+if command -v node >/dev/null 2>&1; then
+    if ! node --test "frontend/tests/*.test.js" 2>&1; then
+        echo "❌ El Tribunal rechaza este commit. Frontend smoke tests failed."
+        exit 1
+    fi
+    echo "   ✓ Frontend smoke passed."
+else
+    echo "   ⚠ node not installed — skipped (CI still enforces frontend-tests)."
+fi
+
 echo ""
 echo "✅ El Tribunal aprueba este commit. Blast Radius = 0 verificado."
-echo "   Gates: cargo check + destructive_tests + property_tests + ipc_contract."
+echo "   Gates: cargo check + lib + destructive + property + ipc_contract + hardening + frontend."
 echo "   Principios: #1 (nada silencioso), #5 (test precede solución),"
 echo "   #8 (Blast Radius control), #11 (mensajes no envenenan), #12 (Arena Reset)."
 echo ""

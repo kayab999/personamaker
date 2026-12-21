@@ -46,7 +46,6 @@ async fn main() {
     autopsy::install_panic_hook();
 
     let run_result = tauri::Builder::default()
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .menu(|handle| {
             let help_menu = Submenu::with_items(
@@ -288,10 +287,9 @@ async fn main() {
             commands::set_llama_server_path,
             commands::pick_llama_server_binary,
             commands::get_llama_server_path,
-            // Utility
-            commands::greet,
-            // C02: Schema export for frontend type synchronization
-            commands::generate_type_schemas,
+            // (debug-only greet + schema export commands removed from the
+            // production IPC surface — audit P1-8. The IPC contract is still
+            // exported by `get_ipc_contract()` for the golden-schema test.)
             // Phase 12.0: Forensic modules
             commands::list_autopsy_dumps,
             commands::get_circuit_breaker_status,

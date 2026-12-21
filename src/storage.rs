@@ -156,6 +156,16 @@ pub fn ensure_avatars_dir(app: &AppHandle) -> Result<PathBuf, String> {
 /// Returns the relative path that should be stored in the character (e.g. "avatars/abc123.png")
 pub fn save_avatar(app: &AppHandle, character_id: &str, data: &str) -> Result<String, String> {
     validate_character_id(character_id)?;
+    /// Audit P1-7: cap avatar payloads before base64 decoding (5 MiB raw).
+    const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_AVATAR_DATA_LEN: usize = (MAX_AVATAR_BYTES / 3 + 1) * 4 + 128;
+    if data.len() > MAX_AVATAR_DATA_LEN {
+        return Err(format!(
+            "Avatar payload too large ({} bytes; max ~{} bytes)",
+            data.len(),
+            MAX_AVATAR_BYTES
+        ));
+    }
     let avatars_dir = ensure_avatars_dir(app)?;
 
     // Strip data URL prefix if present
@@ -169,16 +179,24 @@ pub fn save_avatar(app: &AppHandle, character_id: &str, data: &str) -> Result<St
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data)
         .map_err(|e| format!("Failed to decode avatar image: {}", e))?;
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err(format!(
+            "Avatar image too large ({} bytes; max {} bytes)",
+            bytes.len(),
+            MAX_AVATAR_BYTES
+        ));
+    }
 
-    // Determine extension (very basic)
-    let ext = if data.contains("image/png") {
-        "png"
-    } else if data.contains("image/jpeg") || data.contains("image/jpg") {
-        "jpg"
-    } else if data.contains("image/webp") {
-        "webp"
-    } else {
-        "png" // fallback
+    // Audit P1-7: sniff real image bytes instead of trusting the data-URL label.
+    let detected = infer::get(&bytes)
+        .filter(|kind| kind.mime_type().starts_with("image/"))
+        .ok_or_else(|| "Avatar data is not a recognized image (png/jpg/webp/gif)".to_string())?;
+    let ext = match detected.mime_type() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
     };
 
     let filename = format!("{}.{}", character_id, ext);

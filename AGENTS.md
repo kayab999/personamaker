@@ -40,14 +40,14 @@ Landed post-RC: streaming (Phase B1, 2026-10-30), message revisions backend
 (Phase B2), audit Phase 0+1 fixes (2026-11-04). Still hidden: message-edit UI.
 Not implemented: character-card interop, lorebook/World Info, group chat.
 
-| Criterion (2026-11-04) | State |
+| Criterion (2026-12-21) | State |
 |---|---|
-| Tribunal CI verdict | GREEN locally + on CI (14 jobs incl. coverage floor 30%, audit, deny, ipc-contract) |
-| Test matrix | 180 Rust test fns (incl. 22 streaming, 16 revisions, 12 fuzz rot guards, 5 IPC contract, 2 PDF pipe, 32 destructive) + 6 frontend smoke tests; 0 failing locally |
+| Tribunal CI verdict | GREEN locally (14 CI jobs incl. coverage floor 30%, audit+OSV, deny, sbom, ipc-contract) |
+| Test matrix | 174 Rust test fns (incl. streaming, revisions, fuzz rot guards, IPC contract, PDF pipe/isolation, hardening regressions, destructive) + 8 frontend smoke tests; 0 failing locally |
 | Release-blocker gate | `tests/ipc_contract.rs` asserts frontend↔backend command parity AND `app.withGlobalTauri=true` |
 | Production unwrap()/expect() | 0 (ratchet counts both forms) |
 | Open audit findings | High: 0 · Med: no desktop E2E job · Low: tracked in sweep docs |
-| Known unmitigated vulns | 0 vulnerabilities; 3 accepted-risk ignores in `.cargo/audit.toml` + 8 standing warnings (glib/unic-*/paste) |
+| Known unmitigated vulns | 0 vulnerabilities (cargo audit + OSV/GHSA); 3 accepted-risk ignores in `.cargo/audit.toml` + standing warnings (glib/rustix/paste/chrono) |
 | Human soak / acceptance matrix | OPEN |
 | Fuzz corpus | Seeded (gguf/ndjson/pdf) + rot-guard suite; runbook fuzz/README.md |
 

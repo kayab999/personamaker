@@ -9,18 +9,21 @@
 # Policy: `cargo audit` fails CI on any non-ignored *vulnerability*. The
 # `unmaintained` / `unsound-in-unused-API` / `yanked` entries below are
 # reported as warnings and do not fail the build; they are listed for the
-# record, not ignored.
+# record, not ignored. GHSA coverage beyond RustSec is enforced separately by
+# `scripts/osv_check.py` (CI `audit` job) after a Tauri GHSA was missed by
+# cargo-audit alone in Dec 2026.
 #
 # Entries below are accepted risks with no compatible upstream fix as of
-# 2026-11-04 (verified via `cargo update -p <crate>` — 0 packages updatable).
+# 2026-12-21 (verified via `cargo update -p <crate>` — 0 packages updatable).
 # Re-audit on every Cargo.lock change; drop entries once fixed upstream.
 [advisories]
 ignore = [
     # RUSTSEC-2026-0187: lopdf stack overflow via deeply nested PDF objects.
     # Relevant to F-02 (PDF ingest). Mitigated in-app by catch_unwind +
     # panic="unwind" (hostile PDFs rejected, no full-app kill for Rust-level
-    # panics). Residual: true stack exhaustion is not unwindable — tracked
-    # follow-up is process-isolated PDF parsing. pdf-extract pins lopdf 0.34.
+    # panics). True stack exhaustion is not unwindable and is now contained by
+    # process-isolated PDF parsing (`storage::run_pdf_worker` + tests/pdf_isolation.rs).
+    # pdf-extract pins lopdf 0.34.
     "RUSTSEC-2026-0187",
     # RUSTSEC-2026-0195: quick-xml unbounded namespace allocation (DoS).
     # Transitive (via plist/tauri-bundler chain); only parses trusted local
@@ -32,12 +35,13 @@ ignore = [
 ]
 
 # ---------------------------------------------------------------------------
-# Standing warnings (not ignored — they do not fail the build):
+# Standing warnings (not ignored — they do not fail the build; verified 2026-12-21):
 #
-#   unmaintained  unic-char-property / unic-char-range / unic-common /
-#                 unic-ucd-ident / unic-ucd-version  ← urlpattern ← tauri-utils
-#                 (Tauri internal; no replacement upstream)
+#   unmaintained  chrono 0.4.44 ← tauri/plugin ecosystem (RUSTSEC-2026-0543)
 #   unmaintained  paste, proc-macro-error  ← proc-macro/build-time only
 #   unsound       glib 0.18.5 (VariantStrIter) ← gtk-rs pinned by tauri 2.x;
 #                 `cargo update -p glib` reports 0 packages updatable
+#   unsound       rustix 1.1.4 (xattr zero-length buffer, RUSTSEC-2026-0486)
+#                 ← transitive; unused xattr path
+#   yanked        pin-project-lite 0.2.17 ← transitive, no update selected yet
 # ---------------------------------------------------------------------------

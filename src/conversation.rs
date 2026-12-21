@@ -162,18 +162,27 @@ pub fn create_conversation(
     Ok(metadata)
 }
 
-/// Simple token estimation (Phase 1 - Context Management)
-/// Rough approximation: ~4 characters per token for English text.
-/// This is good enough for budget tracking; more accurate counting
-/// can come later via llama-server tokenize endpoint.
-///
-/// Note: This is intentionally conservative for safety.
+/// Token estimation (Phase 1 - Context Management, improved Audit P1-4).
+/// ASCII approximates ~4 characters per token (same as before); non-ASCII
+/// characters (CJK, emoji, accented scripts) are counted closer to ~1 token
+/// each instead of byte/4, which badly underestimated them (a 3-byte CJK
+/// char previously counted as <1 token). Conservative, never zero for text.
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    // Very rough: 1 token ≈ 4 chars + 1 for safety margin
-    (text.len() + 3) / 4
+    let mut tokens = 0usize;
+    let mut ascii_run = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_run += 1;
+        } else {
+            tokens += (ascii_run + 3) / 4 + 1;
+            ascii_run = 0;
+        }
+    }
+    tokens += (ascii_run + 3) / 4;
+    tokens.max(1)
 }
 
 /// Estimate total tokens for a list of messages (basic long-context foundation).

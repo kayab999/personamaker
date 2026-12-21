@@ -14,7 +14,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 # devtools only via optional feature (not default for commercial release builds)
-tauri = { version = "2", features = [] }
+# protocol-asset: scoped asset:// reads for app-data images/avatars (audit P0-4).
+tauri = { version = "2", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
@@ -27,11 +28,17 @@ which = "6"
 regex = "1"
 portpicker = "0.1"
 
-# File system + Dialog support for proper avatar storage and export/import
-tauri-plugin-fs = "2"
+# Dialog support for proper avatar storage and export/import.
+# The fs plugin is intentionally NOT registered: the frontend never calls
+# `plugin:fs` (all file I/O goes through validated Rust commands), so the
+# broad fs capability/plugin surface was removed (audit P1-8).
 tauri-plugin-dialog = "2"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
+# CSPRNG for per-session loopback API keys (256-bit).
+getrandom = "0.3"
+# Strict URL parsing for open_external_url / endpoint validation.
+url = "2"
 # rustls (not OpenSSL): all traffic is localhost-only; avoids system TLS deps.
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots"] }
 infer = "0.16"

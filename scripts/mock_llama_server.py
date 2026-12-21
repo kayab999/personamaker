@@ -493,7 +493,10 @@ def main():
     p.add_argument("--ctx-size", dest="ctx_size", default=None)
     p.add_argument("-ngl", dest="ngl", default=None)
     p.add_argument("--threads", dest="threads", default=None)
-    p.add_argument("--flash-attn", action="store_true", default=False)
+    # Current llama.cpp takes --flash-attn [on|off|auto]; accept both forms.
+    p.add_argument("--flash-attn", nargs="?", const="on", default="auto")
+    p.add_argument("--cors-origins", dest="cors_origins", default=None)
+    p.add_argument("--no-cors-credentials", dest="cors_credentials", action="store_false", default=True)
     p.add_argument("--mmproj", dest="mmproj", default=None)
     p.add_argument("--batch-size", dest="batch_size", default=None)
     p.add_argument("--ubatch-size", dest="ubatch_size", default=None)
